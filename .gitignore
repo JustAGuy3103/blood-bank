@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+build/
+
+# Statements are private.
+*.csv
+*.xml
+*.sta
+*.zip

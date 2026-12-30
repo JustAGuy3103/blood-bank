@@ -1,0 +1,95 @@
+/// Statements as a table for spreadsheets and other programs.
+namespace bank
+
+/// One payment with everything as text. The field names are the column names.
+@derive(std.Json, Eq, Show)
+pub struct Row {
+    pub kind: str
+    pub statement: str
+    pub own_account: str
+    pub booking: str
+    pub date: str
+    pub value_date: str
+    pub amount: str
+    pub currency: str
+    pub status: str
+    pub reversal: str
+    pub payments: str
+    pub name: str
+    pub account: str
+    pub bic: str
+    pub on_behalf_of: str
+    pub text: str
+    pub reference: str
+    pub end_to_end_id: str
+    pub mandate: str
+    pub creditor_id: str
+    pub booking_text: str
+    pub code: str
+    pub bank_reference: str
+}
+
+pub fn Statement.rows(s: Statement) -> Vec<Row> {
+    [Row {
+        kind: match s.kind { .Statement => "statement", .Intraday => "intraday", .Notification => "notification" }
+        statement: if s.number.is_empty() { s.id.clone() } else { s.number.clone() }
+        own_account: s.account.clone()
+        booking: "${e.booking}"
+        date: date_text(e.date)
+        value_date: date_text(e.value_date)
+        amount: amount_text(e.amount)
+        currency: e.currency.clone()
+        status: match e.status { .Booked => "booked", .Pending => "pending", .Information => "information" }
+        reversal: if e.reversal { "yes" } else { "" }
+        payments: "${e.payments}"
+        name: e.name.clone()
+        account: e.account.clone()
+        bic: e.bic.clone()
+        on_behalf_of: e.on_behalf_of.clone()
+        text: e.text.clone()
+        reference: e.reference.clone()
+        end_to_end_id: e.end_to_end_id.clone()
+        mandate: e.mandate.clone()
+        creditor_id: e.creditor_id.clone()
+        booking_text: e.booking_text.clone()
+        code: e.code.clone()
+        bank_reference: e.bank_reference.clone()
+    } for e in s.entries]
+}
+
+/// The columns in the order of the table.
+priv fn cells(r: Row) -> Vec<(str, str)> {
+    [
+        ("Date", r.date.clone()), ("Value date", r.value_date.clone()), ("Amount", r.amount.clone()), ("Currency", r.currency.clone()),
+        ("Name", r.name.clone()), ("Text", r.text.clone()), ("Account", r.account.clone()), ("BIC", r.bic.clone()), ("On behalf of", r.on_behalf_of.clone()),
+        ("Reference", r.reference.clone()), ("End-to-end ID", r.end_to_end_id.clone()), ("Mandate", r.mandate.clone()), ("Creditor ID", r.creditor_id.clone()),
+        ("Booking text", r.booking_text.clone()), ("Code", r.code.clone()), ("Bank reference", r.bank_reference.clone()), ("Status", r.status.clone()),
+        ("Reversal", r.reversal.clone()), ("Payments", r.payments.clone()), ("Booking", r.booking.clone()), ("Statement", r.statement.clone()),
+        ("Kind", r.kind.clone()), ("Own account", r.own_account.clone()),
+    ]
+}
+
+/// CSV with a header line. With `comma`, amounts look like `12,50` and columns are separated by
+/// semicolons, as spreadsheets in many countries expect it.
+pub fn to_csv(rows: Vec<Row>, comma: bool) -> str {
+    let empty = Row { kind: "", statement: "", own_account: "", booking: "", date: "", value_date: "", amount: "", currency: "", status: "", reversal: "", payments: "", name: "", account: "", bic: "", on_behalf_of: "", text: "", reference: "", end_to_end_id: "", mandate: "", creditor_id: "", booking_text: "", code: "", bank_reference: "" }
+    let out = ""
+    csv_line(mut out, [c.0.clone() for c in cells(empty)], comma)
+    for r in rows {
+        let row = if comma { Row { amount: std.text.replace(r.amount, ".", ","), ..r.clone() } } else { r.clone() }
+        csv_line(mut out, [c.1.clone() for c in cells(row)], comma)
+    }
+    out
+}
+
+priv fn csv_line(mut out: str, cells: Vec<str>, comma: bool) {
+    let separator = if comma { ";" } else { "," }
+    for i in 0..cells.len() {
+        if i > 0 { out.push(separator) }
+        let plain = std.text.find_byte_from(cells[i], 0) { b => b == separator.byte(0) || b == '"' || b == '\n' || b == '\r' } is .None
+        out.push(if plain { cells[i].clone() } else { "\"${std.text.replace(cells[i], "\"", "\"\"")}\"" })
+    }
+    out.push("\r\n")
+}
+
+priv fn date_text(date: Option<std.time.Date>) -> str { if date is .Some(d) { std.time.format_date(d) } else { "" } }

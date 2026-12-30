@@ -1,0 +1,204 @@
+/// CAMT, the XML format (ISO 20022 camt.052, camt.053 and camt.054). Versions differ in a few places
+/// only, so all places are tried.
+namespace bank
+
+priv fn read_camt(text: str) -> File fails { ReadError } {
+    let t = XmlTree.parse(std.bytes.of_str(text))?
+    let f = File { statements: [], warnings: [] }
+    for (path, element, kind) in [("BkToCstmrStmt", "Stmt", Kind.Statement), ("BkToCstmrAcctRpt", "Rpt", Kind.Intraday), ("BkToCstmrDbtCdtNtfctn", "Ntfctn", Kind.Notification)] {
+        let .Some(message) = t.find(0, path) else { continue }
+        for node in t.children(message, element) { read_statement(t, node, kind, mut f) }
+        return f
+    }
+    fail ReadError { message: "this XML file is no bank statement (camt.052, camt.053 or camt.054)" }
+}
+
+priv fn read_statement(t: XmlTree, node: u64, kind: Kind, mut f: File) {
+    let place = "statement ${f.statements.len() + 1}"
+    let s = Statement {
+        kind
+        id: t.text(node, "Id")
+        number: t.first(node, ["LglSeqNb", "ElctrncSeqNb"])
+        account: t.first(node, ["Acct/Id/IBAN", "Acct/Id/Othr/Id"])
+        owner: tidy(t.text(node, "Acct/Ownr/Nm"))
+        currency: t.text(node, "Acct/Ccy")
+        opening: .None
+        closing: .None
+        entries: []
+    }
+    read_balances(t, node, mut s, place, mut f.warnings)
+    let booking: u64 = 0
+    for entry in t.children(node, "Ntry") {
+        booking += 1
+        read_booking(t, entry, booking, mut s, "$place, booking $booking", mut f.warnings)
+    }
+    if s.currency.is_empty() {
+        if s.closing is .Some(b) { s.currency = b.currency.clone() } else if !s.entries.is_empty() { s.currency = s.entries[0].currency.clone() }
+    }
+    f.statements.push(move s)
+}
+
+/// The opening balance may be called the closing balance of the day before. On a page in the middle
+/// and during the day there are interim balances, first the opening, then the closing one.
+priv fn read_balances(t: XmlTree, node: u64, mut s: Statement, place: str, mut warnings: Vec<Warning>) {
+    let interim: Vec<Balance> = []
+    for b in t.children(node, "Bal") {
+        let code = t.text(b, "Tp/CdOrPrtry/Cd")
+        if !(code == "OPBD" || code == "PRCD" || code == "CLBD" || code == "ITBD") { continue }
+        let .Some(amount) = t.amount(b) else {
+            warnings.push(Warning { place: place.clone(), message: "a balance has no readable amount" })
+            continue
+        }
+        let balance = Balance { date: t.date(b, "Dt"), amount, currency: t.currency(b) }
+        match code {
+            "OPBD" => { s.opening = .Some(balance) },
+            "PRCD" => { if s.opening is .None { s.opening = .Some(balance) } },
+            "CLBD" => { s.closing = .Some(balance) },
+            _ => interim.push(balance),
+        }
+    }
+    if interim.is_empty() { return }
+    let last = interim[interim.len() - 1].clone()
+    let had_opening = s.opening is .Some(_)
+    if !had_opening && (interim.len() > 1 || s.closing is .Some(_)) { s.opening = .Some(interim[0].clone()) }
+    if s.closing is .None { s.closing = .Some(last) }
+}
+
+priv fn read_booking(t: XmlTree, node: u64, booking: u64, mut s: Statement, place: str, mut warnings: Vec<Warning>) {
+    let .Some(amount) = t.amount(node) else {
+        warnings.push(Warning { place: place.clone(), message: "left out, because its amount cannot be read" })
+        return
+    }
+    let whole = Entry {
+        booking
+        date: t.date(node, "BookgDt")
+        value_date: t.date(node, "ValDt")
+        amount
+        currency: t.currency(node)
+        status: match t.first(node, ["Sts/Cd", "Sts"]) { "PDNG" | "FUTR" => Status.Pending, "INFO" => Status.Information, _ => Status.Booked }
+        reversal: is_true(t.text(node, "RvslInd"))
+        booking_text: tidy(t.text(node, "AddtlNtryInf"))
+        code: t.code(node)
+        bank_reference: t.text(node, "AcctSvcrRef")
+    }
+    let details: Vec<u64> = []
+    for group in t.children(node, "NtryDtls") { for d in t.children(group, "TxDtls") { details.push(d) } }
+    if details.is_empty() {
+        let count: Option<u64> = try std.num.parse_u64(t.text(node, "NtryDtls/Btch/NbOfTxs"))
+        whole.payments = std.num.max(1, count ?? 1)
+        s.entries.push(whole)
+    } else if details.len() == 1 {
+        s.entries.push(with_details(t, details[0], whole, s.account))
+    } else if amounts_of(t, details, whole) is .Some(amounts) {
+        for i in 0..details.len() { s.entries.push(with_details(t, details[i], Entry { amount: amounts[i], ..whole.clone() }, s.account)) }
+    } else {
+        // Without the single amounts there is nothing to split. The texts are kept.
+        whole.payments = details.len()
+        whole.text = joined([with_details(t, d, whole, s.account).text.clone() for d in details], "; ")
+        s.entries.push(whole)
+    }
+}
+
+/// The amounts of the single payments, if there is one for each and they lead to the booked sum.
+priv fn amounts_of(t: XmlTree, details: Vec<u64>, whole: Entry) -> Option<Vec<decimal.Decimal>> {
+    let amounts: Vec<decimal.Decimal> = []
+    let sum = decimal.Decimal.zero()
+    for d in details {
+        let .Some(holder) = t.in_currency(d, whole.currency) else { return .None }
+        let .Some(plain) = parse_amount(t.text(holder, "Amt"), ".") else { return .None }
+        let side = t.text(d, "CdtDbtInd")
+        let amount = signed(plain, if side.is_empty() { decimal.Decimal.is_negative(whole.amount) } else { side == "DBIT" })
+        sum = decimal.Decimal.checked_add(sum, amount) catch { std.Overflow => return .None }
+        amounts.push(amount)
+    }
+    if sum == whole.amount { .Some(amounts) } else { .None }
+}
+
+priv fn with_details(t: XmlTree, d: u64, whole: Entry, own: str) -> Entry {
+    // The other side of incoming money is the debtor. When a payment is taken back, the roles stay as
+    // they were. An account that is our own is never the other side.
+    let from_debtor = decimal.Decimal.is_negative(whole.amount) == whole.reversal
+    if !own.is_empty() && t.account(d, "DbtrAcct") == own && t.account(d, "CdtrAcct") != own { from_debtor = false }
+    if !own.is_empty() && t.account(d, "CdtrAcct") == own && t.account(d, "DbtrAcct") != own { from_debtor = true }
+    let side = if from_debtor { "Dbtr" } else { "Cdtr" }
+    let lines = [t.own_text(n) for n in t.all(d, "RmtInf/Ustrd")]
+    let own_text = tidy(std.text.join(lines, " "))
+    let id = t.text(d, "Refs/EndToEndId")
+    let code = t.code(d)
+    let bank_reference = t.text(d, "Refs/AcctSvcrRef")
+    let booking_text = whole.booking_text.clone()
+    let more = tidy(t.text(d, "AddtlTxInf"))
+    if booking_text.is_empty() { booking_text = more.clone() }
+    Entry {
+        name: tidy(t.first(d, ["RltdPties/$side/Pty/Nm", "RltdPties/$side/Nm", "RltdPties/$side/Agt/FinInstnId/Nm"]))
+        account: t.account(d, "${side}Acct")
+        bic: t.first(d, ["RltdAgts/${side}Agt/FinInstnId/BICFI", "RltdAgts/${side}Agt/FinInstnId/BIC"])
+        on_behalf_of: tidy(t.first(d, ["RltdPties/Ultmt$side/Pty/Nm", "RltdPties/Ultmt$side/Nm"]))
+        text: own_text
+        reference: t.text(d, "RmtInf/Strd/CdtrRefInf/Ref")
+        end_to_end_id: if id == "NOTPROVIDED" { "" } else { id }
+        mandate: t.text(d, "Refs/MndtId")
+        creditor_id: t.first(d, ["RltdPties/Cdtr/Pty/Id/PrvtId/Othr/Id", "RltdPties/Cdtr/Id/PrvtId/Othr/Id"])
+        booking_text
+        code: if code.is_empty() { whole.code.clone() } else { code }
+        bank_reference: if bank_reference.is_empty() { whole.bank_reference.clone() } else { bank_reference }
+        ..whole.clone()
+    }
+}
+
+priv fn is_true(text: str) -> bool { text == "true" || text == "1" }
+
+/// The first of several places that has a text.
+fn XmlTree.first(t: XmlTree, node: u64, paths: Vec<str>) -> str {
+    for p in paths {
+        let text = t.text(node, p)
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+/// All elements at `path`.
+fn XmlTree.all(t: XmlTree, node: u64, path: str) -> Vec<u64> {
+    let level: Vec<u64> = [node]
+    for step in std.text.split(path, "/") {
+        let next: Vec<u64> = []
+        for parent in level { for c in t.children(parent, step) { next.push(c) } }
+        level = next
+    }
+    level
+}
+
+fn XmlTree.account(t: XmlTree, node: u64, element: str) -> str { t.first(node, ["RltdPties/$element/Id/IBAN", "RltdPties/$element/Id/Othr/Id"]) }
+
+fn XmlTree.currency(t: XmlTree, node: u64) -> str { if t.find(node, "Amt") is .Some(n) { t.attr(n, "Ccy") } else { "" } }
+
+/// The amount below `node`, with its sign.
+fn XmlTree.amount(t: XmlTree, node: u64) -> Option<decimal.Decimal> {
+    let side = t.text(node, "CdtDbtInd")
+    if side != "CRDT" && side != "DBIT" { return .None }
+    let .Some(amount) = parse_amount(t.text(node, "Amt"), ".") else { return .None }
+    .Some(signed(amount, side == "DBIT"))
+}
+
+/// The element that holds the amount of a payment in the currency of the account.
+fn XmlTree.in_currency(t: XmlTree, details: u64, currency: str) -> Option<u64> {
+    for path in ["", "AmtDtls/TxAmt", "AmtDtls/InstdAmt"] {
+        let found: Option<u64> = if path.is_empty() { .Some(details) } else { t.find(details, path) }
+        if found is .Some(n) { if t.currency(n) == currency { return .Some(n) } }
+    }
+    .None
+}
+
+/// `Dt` or `DtTm` below `path`. Some banks write a time into `Dt`.
+fn XmlTree.date(t: XmlTree, node: u64, path: str) -> Option<std.time.Date> {
+    let text = t.first(node, ["$path/Dt", "$path/DtTm"])
+    if text.len() < 10 || !text.is_char_boundary(10) { return .None }
+    try { Option<std.time.Date>.Some(std.time.parse_date(text[0..10])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The code of the bank if there is one, or else the international one.
+fn XmlTree.code(t: XmlTree, node: u64) -> str {
+    let own = t.text(node, "BkTxCd/Prtry/Cd")
+    if !own.is_empty() { return own }
+    joined([t.text(node, "BkTxCd/Domn/Cd"), t.text(node, "BkTxCd/Domn/Fmly/Cd"), t.text(node, "BkTxCd/Domn/Fmly/SubFmlyCd")], "-")
+}

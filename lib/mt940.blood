@@ -1,0 +1,246 @@
+/// MT940 and MT942, the older text format of SWIFT, with the structured texts of German banks.
+namespace bank
+
+/// `:61:` and what follows, until the next tag.
+priv struct Field {
+    line: u64
+    tag: str
+    lines: Vec<str>
+}
+
+priv fn is_mt940(text: str) -> bool { std.text.starts_with(text, ":20:") || std.text.contains(text, "\n:20:") }
+
+priv fn read_mt940(text: str) -> File {
+    let f = File { statements: [], warnings: [] }
+    let after_entry = false
+    let booking: u64 = 0
+    for field in fields_of(text) {
+        let value = std.text.join(field.lines, "")
+        let place = "line ${field.line}"
+        if field.tag == "20" {
+            f.statements.push(Statement { kind: .Statement, id: value.trim(), number: "", account: "", owner: "", currency: "", opening: .None, closing: .None, entries: [] })
+            booking = 0
+        }
+        if f.statements.is_empty() { continue }
+        let at = f.statements.len() - 1
+        match field.tag {
+            "25" | "25P" => { f.statements[at].account = field.lines[0].trim() },
+            "28" | "28C" => { f.statements[at].number = value.trim() },
+            // Only MT942 has this field.
+            "34F" => {
+                f.statements[at].kind = .Intraday
+                if f.statements[at].currency.is_empty() && value.len() >= 3 && value.is_char_boundary(3) { f.statements[at].currency = value[0..3].clone() }
+            },
+            "60F" | "60M" | "62F" | "62M" => {
+                if parse_balance(value) is .Some(b) {
+                    f.statements[at].currency = b.currency.clone()
+                    if std.text.starts_with(field.tag, "60") { f.statements[at].opening = .Some(b) } else { f.statements[at].closing = .Some(b) }
+                } else {
+                    f.warnings.push(Warning { place, message: "this balance cannot be read" })
+                }
+            },
+            "61" => {
+                booking += 1
+                if parse_entry(field, booking, f.statements[at].currency) is .Some(e) {
+                    f.statements[at].entries.push(e)
+                    after_entry = true
+                    continue
+                }
+                f.warnings.push(Warning { place, message: "left out, because this booking cannot be read" })
+            },
+            "86" => { if after_entry { let last = f.statements[at].entries.len() - 1; describe(mut f.statements[at].entries[last], field.lines) } },
+            _ => {},
+        }
+        after_entry = false
+    }
+    f
+}
+
+/// Splits the text at the tags. A tag is at the start of a line: `:`, two digits, maybe a letter, `:`.
+priv fn fields_of(text: str) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let number: u64 = 0
+    let open = false
+    for raw in std.text.split(text, "\n") {
+        number += 1
+        let line = std.text.replace(raw, "\r", "")
+        if tag_of(line) is .Some(tag) {
+            out.push(Field { line: number, tag: tag.clone(), lines: [line[tag.len() + 2..].clone()] })
+            open = true
+        } else if line.trim_view() == "-" || std.text.starts_with(line, "-}") {
+            open = false
+        } else if open {
+            let last = out.len() - 1
+            out[last].lines.push(line)
+        }
+    }
+    out
+}
+
+priv fn tag_of(line: str) -> Option<str> {
+    if line.len() < 4 || line.byte(0) != ':' || !digit_at(line, 1) || !digit_at(line, 2) { return .None }
+    if line.byte(3) == ':' { return .Some(line[1..3].clone()) }
+    if line.len() > 4 && line.byte(4) == ':' && line.byte(3) >= 'A' && line.byte(3) <= 'Z' { return .Some(line[1..4].clone()) }
+    .None
+}
+
+priv fn digit_at(text: str, i: u64) -> bool { i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' }
+
+/// `C261230EUR1234,56`
+priv fn parse_balance(value: str) -> Option<Balance> {
+    let text = value.trim()
+    if text.len() < 11 || !text.is_char_boundary(1) || !text.is_char_boundary(7) || !text.is_char_boundary(10) { return .None }
+    if text.byte(0) != 'C' && text.byte(0) != 'D' { return .None }
+    let .Some(date) = short_date(text[1..7]) else { return .None }
+    let .Some(amount) = parse_amount(text[10..], ",") else { return .None }
+    .Some(Balance { date: .Some(date), amount: signed(amount, text.byte(0) == 'D'), currency: text[7..10].clone() })
+}
+
+/// `YYMMDD`. Years from 80 on are in the last century.
+priv fn short_date(text: str) -> Option<std.time.Date> {
+    if text.len() != 6 { return .None }
+    for i in 0..6 { if !digit_at(text, i) { return .None } }
+    let century = if text.byte(0) >= '8' { "19" } else { "20" }
+    try { Option<std.time.Date>.Some(std.time.parse_date("$century${text[0..2]}-${text[2..4]}-${text[4..6]}")?) } catch { std.Malformed { .. } => .None }
+}
+
+/// `2612301231DR12,50N011REFERENCE//BANKREFERENCE`: value date, booking date (may be missing), side,
+/// third letter of the currency (may be missing), amount, kind, references. More text may follow on
+/// the next line.
+priv fn parse_entry(field: Field, booking: u64, currency: str) -> Option<Entry> {
+    let text = field.lines[0]
+    if text.len() < 6 || !text.is_char_boundary(6) { return .None }
+    let .Some(value_date) = short_date(text[0..6]) else { return .None }
+    let at: u64 = 6
+    let date = value_date
+    if digit_at(text, 6) && digit_at(text, 7) && digit_at(text, 8) && digit_at(text, 9) {
+        date = near(value_date, text[6..10])
+        at = 10
+    }
+    let reversal = at < text.len() && text.byte(at) == 'R'
+    if reversal { at += 1 }
+    if at >= text.len() || (text.byte(at) != 'C' && text.byte(at) != 'D') { return .None }
+    // Taking back a credit removes money from the account.
+    let negative = (text.byte(at) == 'D') != reversal
+    at += 1
+    if at < text.len() && text.byte(at) >= 'A' && text.byte(at) <= 'Z' { at += 1 }
+    let end = at
+    while end < text.len() && (digit_at(text, end) || text.byte(end) == ',') { end += 1 }
+    let .Some(amount) = parse_amount(text[at..end], ",") else { return .None }
+    let e = Entry { booking, date: .Some(date), value_date: .Some(value_date), amount: signed(amount, negative), currency: currency.clone(), reversal }
+    // One letter and three characters for the kind, then the references.
+    if end + 4 <= text.len() && text.is_char_boundary(end) && text.is_char_boundary(end + 4) {
+        e.code = text[end..end + 4].clone()
+        let references = text[end + 4..].clone()
+        let split = std.text.find(references, "//") ?? references.len()
+        let own = references[0..split].trim()
+        if own != "NONREF" { e.end_to_end_id = own }
+        if split < references.len() { e.bank_reference = references[split + 2..].trim() }
+    }
+    if field.lines.len() > 1 { e.booking_text = tidy(std.text.join(field.lines[1..].to_vec(), " ")) }
+    .Some(e)
+}
+
+/// Day and month have no year. At the turn of the year it can be another one than that of `value`.
+priv fn near(value: std.time.Date, month_day: str) -> std.time.Date {
+    let best = value
+    let distance: i64 = 1_000_000
+    for year in [value.year - 1, value.year, value.year + 1] {
+        let date = std.time.parse_date("$year-${month_day[0..2]}-${month_day[2..4]}") catch { std.Malformed { .. } => continue }
+        let days = std.time.days_from_civil(date) - std.time.days_from_civil(value)
+        let away = if days < 0 { -days } else { days }
+        if away < distance {
+            distance = away
+            best = date
+        }
+    }
+    best
+}
+
+/// The text of a booking. German banks write a three-digit code and then parts that start with a
+/// separator and two digits: `166?00TRANSFER?20EREF+123?21SVWZ+Invoice?32ANN LEE`.
+priv fn describe(mut e: Entry, lines: Vec<str>) {
+    let text = std.text.join(lines, "")
+    let structured = text.len() > 6 && digit_at(text, 0) && digit_at(text, 1) && digit_at(text, 2) && text.byte(3) < 0x80 && text.byte(3) > ' ' && !digit_at(text, 3) && digit_at(text, 4) && digit_at(text, 5)
+    if !structured {
+        e.text = tidy(wrapped(lines, 65))
+        return
+    }
+    e.code = text[0..3].clone()
+    let first = true
+    let purpose: Vec<str> = []
+    let name: Vec<str> = []
+    let separator = text[3..4].clone()
+    for part in std.text.split(text, separator) {
+        if first {
+            first = false
+            continue
+        }
+        if !digit_at(part, 0) || !digit_at(part, 1) {
+            // The separator itself was part of a text.
+            if !part.is_empty() && !purpose.is_empty() { let last = purpose.len() - 1; purpose[last].push("$separator$part") }
+            continue
+        }
+        let value = part[2..].clone()
+        match part[0..2] {
+            "00" => { e.booking_text = tidy(value) },
+            "30" => { e.bic = value.trim() },
+            "31" => { e.account = value.trim() },
+            "32" | "33" => name.push(value),
+            number => { if (number >= "20" && number <= "29") || (number >= "60" && number <= "63") { purpose.push(value) } },
+        }
+    }
+    e.name = tidy(wrapped(name, 27))
+    sepa_parts(mut e, purpose)
+}
+
+/// Long texts are cut into pieces of `width` characters. Banks often drop the blank at the end of a
+/// piece, so a shorter piece is followed by a blank.
+priv fn wrapped(pieces: Vec<str>, width: u64) -> str {
+    let out = ""
+    for p in pieces {
+        out.push(p)
+        if characters(p) < width { out.push(" ") }
+    }
+    out
+}
+
+/// Parts of the purpose that start with a keyword such as `EREF+`.
+priv const KEYWORDS: [str; 13] = ["EREF+", "KREF+", "MREF+", "CRED+", "DEBT+", "COAM+", "OAMT+", "SVWZ+", "ABWA+", "ABWE+", "IBAN+", "BIC+", "PURP+"]
+
+priv fn sepa_parts(mut e: Entry, purpose: Vec<str>) {
+    let keyword = ""
+    let pieces: Vec<str> = []
+    let plain: Vec<str> = []
+    for p in purpose {
+        let next = ""
+        for k in KEYWORDS { if std.text.starts_with(p, k) { next = k.clone() } }
+        if next.is_empty() {
+            pieces.push(p.clone())
+            continue
+        }
+        finish_part(mut e, keyword, pieces, mut plain)
+        keyword = next
+        // The keyword counts for the width of the piece.
+        pieces = [p.clone()]
+    }
+    finish_part(mut e, keyword, pieces, mut plain)
+    e.text = std.text.join(plain, " ")
+}
+
+priv fn finish_part(mut e: Entry, keyword: str, pieces: Vec<str>, mut plain: Vec<str>) {
+    let whole = wrapped(pieces, 27)
+    if whole.len() < keyword.len() { return }
+    let value = tidy(whole[keyword.len()..])
+    if value.is_empty() { return }
+    match keyword {
+        "" | "SVWZ+" => plain.push(value),
+        "EREF+" => { e.end_to_end_id = if value == "NOTPROVIDED" { "" } else { value } },
+        "MREF+" => { e.mandate = value },
+        "CRED+" => { e.creditor_id = value },
+        "ABWA+" | "ABWE+" => { e.on_behalf_of = value },
+        "IBAN+" => { if e.account.is_empty() { e.account = value } },
+        "BIC+" => { if e.bic.is_empty() { e.bic = value } },
+        _ => {},
+    }
+}

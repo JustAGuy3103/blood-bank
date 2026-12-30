@@ -1,0 +1,178 @@
+namespace bank
+
+priv const MT940: str = "\r\n:20:STARTUMS\r\n:25:10020030/1234567\r\n:28C:00005/001\r\n:60F:C261230EUR1000,00\r\n:61:2701021231DR12,50NDDTNONREF//ABC1\r\n:86:105?00FOLGELASTSCHRIFT?109075?20EREF+E-1?21MREF+M-1?22CRED+DE98ZZZ09999999999\r\n?23SVWZ+Invoice 70 for the ver?24y long garden hose?30COBADEFFXXX?31DE893704004405\r\n32013000?32Garden and Tools Company Lt?33d\r\n:61:270102C100,NTRFREF 7\r\n/OCMT/EUR100,/\r\n:86:Rent January\r\nflat 3\r\n:61:270102RD5,00NRTI\r\n:62F:C270102EUR1092,50\r\n:86:not a booking\r\n-\r\n"
+
+priv fn day(text: str) -> Option<std.time.Date> { try { Option<std.time.Date>.Some(std.time.parse_date(text)?) } catch { std.Malformed { .. } => .None } }
+
+priv fn from_text(text: str) -> File fails { ReadError } { read(std.bytes.of_str(text))? }
+
+test "MT940 with the texts of a German bank" {
+    let f = from_text(MT940)?
+    assert f.warnings.is_empty() && f.statements.len() == 1
+    let s = f.statements[0]
+    assert s.kind == .Statement && s.id == "STARTUMS" && s.account == "10020030/1234567" && s.number == "00005/001" && s.currency == "EUR"
+    assert s.adds_up() == .Some(true) && s.entries.len() == 3
+    let e = s.entries[0]
+    assert e.date == day("2026-12-31") && e.value_date == day("2027-01-02")
+    assert amount_text(e.amount) == "-12.50" && e.currency == "EUR" && !e.reversal
+    assert e.name == "Garden and Tools Company Ltd" && e.account == "DE89370400440532013000" && e.bic == "COBADEFFXXX"
+    assert e.text == "Invoice 70 for the very long garden hose"
+    assert e.end_to_end_id == "E-1" && e.mandate == "M-1" && e.creditor_id == "DE98ZZZ09999999999"
+    assert e.booking_text == "FOLGELASTSCHRIFT" && e.code == "105" && e.bank_reference == "ABC1"
+    let rent = s.entries[1]
+    assert amount_text(rent.amount) == "100.00" && rent.date == day("2027-01-02") && rent.text == "Rent January flat 3"
+    assert rent.end_to_end_id == "REF 7" && rent.code == "NTRF" && rent.booking_text == "/OCMT/EUR100,/"
+    assert amount_text(s.entries[2].amount) == "5.00" && s.entries[2].reversal && s.entries[2].booking == 3 && s.entries[2].text.is_empty()
+}
+
+test "a balance that does not add up is noticed" {
+    let f = from_text(std.text.replace(MT940, "DR12,50", "DR12,51"))?
+    assert f.warnings == [Warning { place: "statement 1", message: "the opening balance and the bookings do not lead to the closing balance" }]
+}
+
+test "a damaged booking is reported with its line" {
+    let f = from_text(std.text.replace(MT940, ":61:270102C100,", ":61:270102X100,"))?
+    assert f.warnings[0] == Warning { place: "line 10", message: "left out, because this booking cannot be read" }
+    assert f.statements[0].entries.len() == 2 && f.statements[0].adds_up() == .Some(false)
+    // Its text must not end up in the booking before.
+    assert f.statements[0].entries[0].text == "Invoice 70 for the very long garden hose"
+}
+
+test "pieces of a text" {
+    // A full piece goes on without a blank, a shorter one ended with a blank that is missing.
+    assert wrapped(["123456789", "0", "ab"], 9) == "1234567890 ab "
+    assert near(day("2027-01-02").get()?, "1231") == day("2026-12-31").get()? && near(day("2026-12-31").get()?, "0102") == day("2027-01-02").get()?
+    assert near(day("2028-03-01").get()?, "0229") == day("2028-02-29").get()?
+}
+
+test "amounts" {
+    for a in [("1,", "1.00"), ("0,5", "0.50"), ("1234,567", "1234.567"), ("12,5000", "12.50")] { assert amount_text(parse_amount(a.0, ",").get()?) == a.1 }
+    for bad in ["", ",", ",5", "1.5", "1,2,3", "-1", "1e5", "1 000"] { assert parse_amount(bad, ",") is .None }
+}
+
+test "Windows-1252" {
+    let bytes = std.bytes.of_str(MT940)
+    let old: Vec<u8> = []
+    for b in bytes { old.push(if b == 'G' { 0xDC } else { b }) }
+    assert read(old)?.statements[0].entries[0].name == "Üarden and Tools Company Ltd"
+}
+
+priv const HEAD: str = "<?xml version=\"1.0\"?><Document xmlns=\"urn:iso:std:iso:20022:tech:xsd:camt.053.001.08\"><BkToCstmrStmt><Stmt><Id>S1</Id><ElctrncSeqNb>7</ElctrncSeqNb><Acct><Id><IBAN>DE89370400440532013000</IBAN></Id><Ccy>EUR</Ccy></Acct>"
+priv const TAIL: str = "</Stmt></BkToCstmrStmt></Document>"
+
+priv fn balance(code: str, amount: str, side: str) -> str { "<Bal><Tp><CdOrPrtry><Cd>$code</Cd></CdOrPrtry></Tp><Amt Ccy=\"EUR\">$amount</Amt><CdtDbtInd>$side</CdtDbtInd><Dt><Dt>2026-12-30</Dt></Dt></Bal>" }
+
+priv fn booking(amount: str, side: str, more: str) -> str { "<Ntry><Amt Ccy=\"EUR\">$amount</Amt><CdtDbtInd>$side</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-12-30</Dt></BookgDt>$more</Ntry>" }
+
+priv fn payment(name: str, amount: str) -> str { "<TxDtls><Refs><EndToEndId>NOTPROVIDED</EndToEndId></Refs>$amount<RltdPties><Dbtr><Pty><Nm>$name</Nm></Pty></Dbtr><Cdtr><Pty><Nm>Me</Nm></Pty></Cdtr></RltdPties><RmtInf><Ustrd>for $name</Ustrd></RmtInf></TxDtls>" }
+
+test "CAMT: a batch is split when the bank gives the amounts" {
+    let batch = "<NtryDtls>${payment("Ann", "<Amt Ccy=\"EUR\">10.00</Amt><CdtDbtInd>CRDT</CdtDbtInd>")}${payment("Bob", "<Amt Ccy=\"EUR\">2.50</Amt><CdtDbtInd>CRDT</CdtDbtInd>")}</NtryDtls>"
+    let f = from_text("$HEAD${balance("OPBD", "1.00", "DBIT")}${balance("CLBD", "11.50", "CRDT")}${booking("12.50", "CRDT", batch)}$TAIL")?
+    assert f.warnings.is_empty()
+    let s = f.statements[0]
+    assert s.adds_up() == .Some(true) && s.number == "7" && s.opening == .Some(Balance { date: day("2026-12-30"), amount: decimal.Decimal.from_i64(-1), currency: "EUR" })
+    assert [e.name.clone() for e in s.entries] == ["Ann", "Bob"] && [amount_text(e.amount) for e in s.entries] == ["10.00", "2.50"]
+    assert s.entries[0].booking == 1 && s.entries[1].booking == 1 && s.entries[0].end_to_end_id.is_empty()
+}
+
+test "CAMT: a batch without amounts, or with wrong ones, stays one entry" {
+    for amounts in [("", ""), ("<Amt Ccy=\"EUR\">1.00</Amt>", "<Amt Ccy=\"EUR\">2.00</Amt>"), ("<Amt Ccy=\"USD\">10.00</Amt>", "<Amt Ccy=\"USD\">2.50</Amt>")] {
+        let f = from_text("$HEAD${booking("12.50", "CRDT", "<NtryDtls>${payment("Ann", amounts.0)}${payment("Bob", amounts.1)}</NtryDtls>")}$TAIL")?
+        let e = f.statements[0].entries[0]
+        assert f.statements[0].entries.len() == 1 && e.payments == 2 && amount_text(e.amount) == "12.50" && e.text == "for Ann; for Bob"
+    }
+}
+
+priv fn other(side: str, details: str) -> str fails { ReadError } { from_text("$HEAD${booking("1", side, details)}$TAIL")?.statements[0].entries[0].name.clone() }
+
+test "CAMT: the other side" {
+    let both = "<NtryDtls><TxDtls><RltdPties><Dbtr><Nm>Payer</Nm></Dbtr><Cdtr><Nm>Receiver</Nm></Cdtr></RltdPties></TxDtls></NtryDtls>"
+    assert other("CRDT", both)? == "Payer" && other("DBIT", both)? == "Receiver"
+    assert other("CRDT", "<RvslInd>true</RvslInd>$both")? == "Receiver" && other("DBIT", "<RvslInd>true</RvslInd>$both")? == "Payer"
+    let returned = std.text.replace(both, "</Dbtr>", "</Dbtr><DbtrAcct><Id><IBAN>DE89370400440532013000</IBAN></Id></DbtrAcct>")
+    assert other("CRDT", returned)? == "Receiver"
+}
+
+test "CAMT: warnings, and files that are no statements" {
+    let f = from_text("$HEAD${booking("1,50", "CRDT", "")}${booking("1.50", "", "")}${booking("2", "DBIT", "")}$TAIL")?
+    assert [w.place.clone() for w in f.warnings] == ["statement 1, booking 1", "statement 1, booking 2"] && f.statements[0].entries[0].booking == 3
+    for bad in ["", "hello", "<Document/>", "<Document><BkToCstmrStmt>", "<!DOCTYPE x><Document/>"] { assert (try from_text(bad)) is .Err(_) }
+}
+
+test "the table" {
+    let rows = from_text(MT940)?.statements[0].rows()
+    let csv = std.text.split(to_csv(rows, false), "\r\n")
+    assert std.text.starts_with(csv[0], "Date,Value date,Amount,Currency,Name,Text,") && csv.len() == 5
+    assert std.text.starts_with(csv[1], "2026-12-31,2027-01-02,-12.50,EUR,Garden and Tools Company Ltd,")
+    assert std.text.starts_with(std.text.split(to_csv(rows, true), "\r\n")[1], "2026-12-31;2027-01-02;-12,50;EUR;")
+}
+
+/// Reading it may fail, but it must come to an end.
+priv fn check_no_trap(file: [u8]) { let _ = try read(file) }
+
+test "damaged files never trap" {
+    let camt = "$HEAD${balance("OPBD", "1.00", "DBIT")}${booking("12.50", "CRDT", "<NtryDtls>${payment("Ä", "<Amt Ccy=\"EUR\">12.50</Amt>")}</NtryDtls>")}$TAIL"
+    for whole in [MT940.clone(), camt] {
+        let bytes = std.bytes.of_str(whole)
+        for i in 0..bytes.len() {
+            check_no_trap(bytes[0..i])
+            for other in [0x3Fu8, 0x0A, 0x3A, 0x39, 0x3C, 0xC3] {
+                let changed = bytes.clone()
+                changed[i] = other
+                check_no_trap(changed)
+            }
+        }
+    }
+}
+
+test "MT940: what only looks like a tag or a structured text" {
+    let texts = ":x0:a\n:2x:b\nc:20:d\n:20\n:86a"
+    let f = from_text(":20:A\n:20:\n:60F:C261230EUR1\n:61:261230C1,\n:86:12? 20 x\n$texts\n:61:261230C1,\n:86:1234567\n:61:261230C1,\n:86:123 20 months\n:61:261230C1,\n:86:123?20\n:61:261230C1,\n:86:123?2x\n:61:261230C1,\n:86:12?320abc\n:61:261230C1,\n:86:123?20a\n:62F:D261230EUR0,5")?
+    assert f.statements.len() == 2 && f.statements[0].id == "A" && f.statements[1].id.is_empty()
+    let s = f.statements[1].clone()
+    assert [e.text.clone() for e in s.entries] == ["12? 20 x ${std.text.replace(texts, "\n", " ")}", "1234567", "123 20 months", "123?20", "123?2x", "12?320abc", "a"]
+    assert amount_text(s.opening.get()?.amount) == "1.00" && amount_text(s.closing.get()?.amount) == "-0.50"
+}
+
+test "MT940: the separator inside of a text, and other parts" {
+    let f = from_text(":20:A\n:61:261230C1,\n:86:166?20SVWZ+Why? Because?21ABWA+Carl?22IBAN+DE1?23BIC+X?60more?33Ann?99no")?
+    let e = f.statements[0].entries[0]
+    assert e.text == "Why? Because" && e.on_behalf_of == "Carl" && e.account == "DE1" && e.bic == "X more" && e.name == "Ann" && e.booking_text.is_empty()
+}
+
+test "marks at the start of a file and the euro sign" {
+    let marked: Vec<u8> = [0xEF, 0xBB, 0xBF]
+    for text in [MT940.clone(), "$HEAD${booking("1", "CRDT", "")}$TAIL"] {
+        let file = marked.clone()
+        for b in std.bytes.of_str(text) { file.push(b) }
+        assert read(file)?.statements[0].entries.len() >= 1
+    }
+    assert [windows_1252(b) for b in [0x7Fu8, 0x80, 0x9F, 0xA0, 0xFC]] == [0x7Fu32, 0x20AC, 0x178, 0xA0, 0xFC]
+}
+
+test "CAMT: the other two kinds of files" {
+    let one = "$HEAD${balance("XPCD", "9", "CRDT")}${balance("OPBD", "1", "CRDT")}${balance("CLBD", "3", "CRDT")}${booking("2", "CRDT", "")}$TAIL"
+    assert from_text(one)?.statements[0].kind == .Statement && from_text(one)?.statements[0].adds_up() == .Some(true)
+    let day = std.text.replace(std.text.replace(one, "BkToCstmrStmt", "BkToCstmrAcctRpt"), "Stmt>", "Rpt>")
+    assert from_text(day)?.statements[0].kind == .Intraday
+    let note = std.text.replace(std.text.replace(one, "BkToCstmrStmt", "BkToCstmrDbtCdtNtfctn"), "Stmt>", "Ntfctn>")
+    assert from_text(note)?.statements[0].kind == .Notification
+}
+
+test "CAMT: with a prefix, and interim balances" {
+    let one = "$HEAD${balance("ITBD", "1", "CRDT")}${balance("ITBD", "3", "CRDT")}${booking("2", "CRDT", "")}$TAIL"
+    let s = from_text(one)?.statements[0].clone()
+    assert s.adds_up() == .Some(true)
+    let alone = from_text(std.text.replace(one, balance("ITBD", "1", "CRDT"), ""))?.statements[0].clone()
+    assert alone.opening is .None && alone.closing is .Some(_)
+    let prefixed = std.text.replace(std.text.replace(std.text.replace(one, "</", "</p:"), "<", "<p:"), "<p:/p:", "</p:")
+    let xml = std.text.replace(std.text.replace(prefixed, "<p:?xml", "<?xml"), "xmlns=", "xmlns:p=")
+    assert to_csv(from_text(xml)?.statements[0].rows(), false) == to_csv(s.rows(), false)
+    assert XmlTree.parse(std.bytes.of_str(xml))?.root_namespace() == "urn:iso:std:iso:20022:tech:xsd:camt.053.001.08"
+}
+
+test "MT942: the currency without a balance" {
+    let s = from_text(":20:A\n:34F:USD0,\n:61:261230C1,\n:34F:EUR0,")?.statements[0].clone()
+    assert s.kind == .Intraday && s.currency == "USD" && s.entries[0].currency == "USD" && s.adds_up() is .None
+}

@@ -1,0 +1,124 @@
+/// What a bank tells about an account, the same for all file formats. A text is empty when the bank
+/// does not say anything.
+namespace bank
+
+pub struct File {
+    pub statements: Vec<Statement>
+    /// What could not be read or does not add up. Look at these before you rely on the numbers.
+    pub warnings: Vec<Warning>
+}
+
+@derive(Eq, Show)
+pub struct Warning {
+    /// For example `statement 2, booking 5` or `line 12`.
+    pub place: str
+    pub message: str
+}
+
+/// The file could not be read at all.
+@derive(Eq, Show)
+pub struct ReadError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// The final statement of one or more days (camt.053, MT940).
+    Statement,
+    /// What happened so far today (camt.052, MT942). The same bookings come again in a statement.
+    Intraday,
+    /// Details for single bookings (camt.054). The same bookings are also in a statement.
+    Notification,
+}
+
+pub struct Statement {
+    pub kind: Kind
+    pub id: str
+    pub number: str
+    /// IBAN, or another account number.
+    pub account: str
+    pub owner: str
+    pub currency: str
+    pub opening: Option<Balance>
+    pub closing: Option<Balance>
+    pub entries: Vec<Entry>
+}
+
+@derive(Eq, Show)
+pub struct Balance {
+    pub date: Option<std.time.Date>
+    /// Below zero when the account is overdrawn.
+    pub amount: decimal.Decimal
+    pub currency: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Booked,
+    /// May still change or disappear.
+    Pending,
+    /// Only information, no money has moved.
+    Information,
+}
+
+/// One payment.
+@derive(Eq, Show)
+pub struct Entry {
+    /// Payments that the bank has booked as one sum share a number. Counted from 1 in each statement.
+    pub booking: u64
+    /// How many payments this is. More than 1 if the bank does not give their amounts.
+    pub payments: u64 = 1
+    pub date: Option<std.time.Date> = .None
+    pub value_date: Option<std.time.Date> = .None
+    /// Below zero when money leaves the account.
+    pub amount: decimal.Decimal
+    pub currency: str = ""
+    pub status: Status = .Booked
+    /// An earlier payment is taken back.
+    pub reversal: bool = false
+    /// The other side.
+    pub name: str = ""
+    pub account: str = ""
+    pub bic: str = ""
+    /// For whom the other side acts, if the bank says so.
+    pub on_behalf_of: str = ""
+    /// What the payment is for.
+    pub text: str = ""
+    /// A creditor reference, instead of or in addition to `text`.
+    pub reference: str = ""
+    pub end_to_end_id: str = ""
+    pub mandate: str = ""
+    pub creditor_id: str = ""
+    /// How the bank calls this kind of booking, for example `SEPA direct debit`.
+    pub booking_text: str = ""
+    /// The code for this kind of booking, for example `PMNT-RCDT-ESCT`, `166` or `NTRF`.
+    pub code: str = ""
+    /// The number that the bank has given to the booking.
+    pub bank_reference: str = ""
+}
+
+/// Whether the opening balance and all bookings lead to the closing balance. `None` if the bank does
+/// not give both, or if there are several currencies.
+pub fn Statement.adds_up(s: Statement) -> Option<bool> {
+    let .Some(opening) = s.opening else { return .None }
+    let .Some(closing) = s.closing else { return .None }
+    if opening.currency != closing.currency { return .None }
+    let sum = opening.amount
+    for e in s.entries {
+        if !(e.status is .Booked) { continue }
+        if e.currency != opening.currency { return .None }
+        sum = decimal.Decimal.checked_add(sum, e.amount) catch { std.Overflow => return .None }
+    }
+    .Some(sum == closing.amount)
+}
+
+/// With at least two decimal places and without needless zeros: `-12.50`.
+pub fn amount_text(amount: decimal.Decimal) -> str {
+    let text = "$amount"
+    let point = std.text.find(text, ".") ?? text.len()
+    let whole = text[0..point].clone()
+    let part = if point < text.len() { text[point + 1..].clone() } else { "" }
+    while part.len() > 2 && std.text.ends_with(part, "0") { part = part[0..part.len() - 1].clone() }
+    while part.len() < 2 { part.push("0") }
+    "$whole.$part"
+}

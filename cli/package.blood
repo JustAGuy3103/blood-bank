@@ -1,0 +1,11 @@
+/// The `bank` command-line program.
+Package {
+    name: "bank_cli"
+    version: "0.1.0"
+    entry: "bank_cli.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bank", source: .Path { path: "../lib" } }
+        Dep { name: "zip", source: .Blood }
+    ]
+}
