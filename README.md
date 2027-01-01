@@ -82,6 +82,7 @@ official `decimal` package, below zero when money leaves the account.
 | Another file format | `read` in `lib/read.blood` |
 | Columns of the table | `cells` in `lib/table.blood` |
 | Options and output formats of the program | `cli/main.blood` |
+| A new version | `version` in both `package.blood` files and in `cli/main.blood`, `--tag` in this file, and an entry in `CHANGELOG.md` |
 | Blood version | `toolchain` in `workspace.blood` |
 
 ## Tests
@@ -92,6 +93,10 @@ scripts/test-cli.py build/bank
 ```
 
 The script writes random statements as CAMT version 02 and 08 and as MT940, and compares every payment.
+
+## Changes
+
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each version and what does not work.
 
 ## License
 
